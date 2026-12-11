@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 from aif360.metrics import BinaryLabelDatasetMetric
 import os
+import re
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score
@@ -26,10 +27,11 @@ DATA_DIR = Path(app.instance_path) / "data"
 @app.before_request
 def require_local_access():
     # This demo shares one dataset and fixed output files. It is not multi-user.
-    if request.remote_addr not in {"127.0.0.1", "::1"} or request.host not in {
-        "127.0.0.1:5000", "localhost:5000", "[::1]:5000",
-        "127.0.0.1", "localhost", "[::1]",
-    }:
+    # Accept alternate local development ports without trusting arbitrary Host names.
+    local_host = re.fullmatch(
+        r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", request.host
+    )
+    if request.remote_addr not in {"127.0.0.1", "::1"} or not local_host:
         return "This demo only accepts local requests.", 403
     if request.method == "POST":
         origin = request.headers.get("Origin")
