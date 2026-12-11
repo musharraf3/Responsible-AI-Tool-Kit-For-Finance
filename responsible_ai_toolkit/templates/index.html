@@ -81,58 +81,32 @@
 
 <!-- JavaScript for Bias Explanation -->
 <script>
-    function requestExplanation() {
-        // Fetch bias metrics dynamically from the backend
-        fetch('/get_bias_metrics', {
-            method: 'GET',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        })
-        .then(response => response.json())
-        .then(biasMetrics => {
-            if (biasMetrics.error) {
-                console.error("Error fetching bias metrics:", biasMetrics.error);
-                document.getElementById('biasExplanation').innerHTML = `<strong>Error:</strong> ${biasMetrics.error}`;
+    async function requestExplanation() {
+        const output = document.getElementById('biasExplanation');
+        output.style.whiteSpace = 'pre-wrap';
+        output.textContent = 'Loading…';
+        try {
+            const metricsResponse = await fetch('/get_bias_metrics');
+            const metrics = await metricsResponse.json();
+            if (!metricsResponse.ok || metrics.error) {
+                output.textContent = metrics.error || 'Failed to fetch bias metrics.';
                 return;
             }
-
-            const originalBias = biasMetrics.original_bias;
-            const combinedBias = biasMetrics.combined_bias;
-
-            // Send the explanation request with the fetched metrics
-            fetch('/explain_bias', {
+            const response = await fetch('/explain_bias', {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ original_bias: originalBias, combined_bias: combinedBias })
-            })
-            .then(response => response.json())
-            .then(data => {
-                const biasExplanationDiv = document.getElementById('biasExplanation');
-
-                if (data.explanation) {
-                    console.log("Explanation:", data.explanation); // Debugging
-                    // Format the explanation: Bold **text** and replace newlines with <br>
-                    const formattedExplanation = data.explanation.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>').replace(/\n/g, '<br>');
-                    biasExplanationDiv.innerHTML = `<strong>Explanation:</strong><br>${formattedExplanation}`;
-                } else if (data.error) {
-                    console.error("Error from server:", data.error); // Debugging
-                    biasExplanationDiv.innerHTML = `<strong>Error:</strong> Server Error: ${data.error}`;
-                } else {
-                    biasExplanationDiv.innerHTML = `<strong>Error:</strong> Failed to generate explanation.`;
-                }
-            })
-            .catch(error => {
-                console.error('Network Error:', error); // Debugging
-                document.getElementById('biasExplanation').innerHTML = `<strong>Error:</strong> A network error occurred.`;
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    original_bias: metrics.original_bias,
+                    combined_bias: metrics.combined_bias,
+                }),
             });
-        })
-        .catch(error => {
-            console.error('Network Error:', error);
-            document.getElementById('biasExplanation').innerHTML = `<strong>Error:</strong> Failed to fetch bias metrics.`;
-        });
+            const data = await response.json();
+            output.textContent = response.ok && data.explanation
+                ? 'Explanation:\n' + data.explanation
+                : data.error || 'Failed to generate explanation.';
+        } catch {
+            output.textContent = 'A network error occurred.';
+        }
     }
 </script>
 

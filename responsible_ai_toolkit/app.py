@@ -12,19 +12,29 @@ import matplotlib.pyplot as plt
 import matplotlib
 import openai
 from dotenv import load_dotenv
-# Set OpenAI API key
-openai.api_key = os.getenv("")
-matplotlib.use('Agg')  # Use non-GUI backend
-
-load_dotenv()  # Load environment variables from .env
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+matplotlib.use('Agg')
+load_dotenv()
 openai.api_key = os.getenv("OPENAI_API_KEY")
-print(f"OpenAI API Key: {openai.api_key}")
-
-
-openai.api_key = ""
 
 app = Flask(__name__)
-app.config['UPLOAD_FOLDER'] = 'uploads'
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
+app.config["UPLOAD_FOLDER"] = Path(app.instance_path) / "uploads"
+DATA_DIR = Path(app.instance_path) / "data"
+
+@app.before_request
+def require_local_access():
+    # This demo shares one dataset and fixed output files. It is not multi-user.
+    if request.remote_addr not in {"127.0.0.1", "::1"} or request.host not in {
+        "127.0.0.1:5000", "localhost:5000", "[::1]:5000",
+        "127.0.0.1", "localhost", "[::1]",
+    }:
+        return "This demo only accepts local requests.", 403
+    if request.method == "POST":
+        origin = request.headers.get("Origin")
+        if (origin and origin != request.host_url.rstrip("/")) or request.headers.get("Sec-Fetch-Site") == "cross-site":
+            return "Cross-origin requests are not allowed.", 403
 
 # Route: Home Page
 @app.route('/')
@@ -90,27 +100,36 @@ def visualize_bias(original_bias, combined_bias, plots_dir):
 # Route: Upload Dataset
 @app.route('/upload', methods=['POST'])
 def upload():
-    global uploaded_file_name  # Use global variable to track file name
-    if 'file' not in request.files:
-        return "No file found"
-    file = request.files['file']
-    if file.filename == '':
-        return "No selected file"
-    file_path = os.path.join(app.config['UPLOAD_FOLDER'], file.filename)
-    file.save(file_path)
-    uploaded_file_name = file.filename  # Save the file name globally
-    return f"File {file.filename} uploaded successfully!"
+    file = request.files.get("file")
+    if not file or Path(file.filename).suffix.lower() != ".csv":
+        return "Select a CSV file.", 400
+    folder = app.config["UPLOAD_FOLDER"]
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Never trust or reflect the client-supplied filename.
+    with NamedTemporaryFile(dir=folder, delete=False) as upload_file:
+        temp_path = Path(upload_file.name)
+        try:
+            file.save(upload_file)
+            upload_file.flush()
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+    try:
+        temp_path.replace(folder / "dataset.csv")
+    finally:
+        temp_path.unlink(missing_ok=True)
+    return "Dataset uploaded successfully."
 
 # Route: Data Preprocessing
 @app.route('/preprocess', methods=['POST'])
 def preprocess():
-    global uploaded_file_name  # Access the uploaded file name
-    if not uploaded_file_name:
-        return "No file uploaded!"
-    file_path = os.path.join(app.config['UPLOAD_FOLDER'], uploaded_file_name)
-
-    # Load the dataset
-    data = pd.read_csv(file_path)
+    file_path = app.config["UPLOAD_FOLDER"] / "dataset.csv"
+    if not file_path.is_file():
+        return "No file uploaded.", 400
+    try:
+        data = pd.read_csv(file_path)
+    except (ValueError, UnicodeError):
+        return "The uploaded file is not a readable CSV dataset.", 400
 
     # Handle missing values for numeric columns
     numeric_cols = data.select_dtypes(include=['number']).columns
@@ -129,17 +148,18 @@ def preprocess():
         data['Loan_Status'] = data['Loan_Status'].map({'Y': 1, 'N': 0})
 
     # Save preprocessed data
-    processed_path = os.path.join('data', 'preprocessed_data.csv')
+    DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    processed_path = DATA_DIR / 'preprocessed_data.csv'
     data.to_csv(processed_path, index=False)
 
-    return jsonify({"message": "Data preprocessed successfully!", "processed_path": processed_path})
+    return jsonify({"message": "Data preprocessed successfully!"})
 
 
 # Route: Generate Synthetic Data (GAN)
 @app.route('/generate_data', methods=['POST'])
 def generate_data():
     # Load the preprocessed dataset
-    preprocessed_path = os.path.join('data', 'preprocessed_data.csv')
+    preprocessed_path = DATA_DIR / 'preprocessed_data.csv'
     if not os.path.exists(preprocessed_path):
         return render_template('index.html', message="Preprocessed data not found.")
 
@@ -169,7 +189,7 @@ def generate_data():
     combined_target = np.hstack([target, target])  # Duplicate target for synthetic data
 
     # Save synthetic data
-    synthetic_path = os.path.join('data', 'synthetic_data.csv')
+    synthetic_path = DATA_DIR / 'synthetic_data.csv'
     pd.DataFrame(synthetic_data, columns=numeric_data.columns).to_csv(synthetic_path, index=False)
 
     # Compare distributions
@@ -188,7 +208,7 @@ def generate_data():
         plt.xlabel(column)
         plt.ylabel("Frequency")
         plt.legend()
-        plot_path = os.path.join(plots_dir, f"{column}_comparison.png")
+        plot_path = os.path.join(plots_dir, f"feature_{i}_comparison.png")
         plt.savefig(plot_path)
         plt.close()
 
@@ -209,8 +229,8 @@ def generate_data():
 @app.route('/train_model', methods=['POST'])
 def train_model():
     # Load synthetic data and target variable
-    synthetic_data_path = os.path.join('data', 'synthetic_data.csv')
-    preprocessed_data_path = os.path.join('data', 'preprocessed_data.csv')
+    synthetic_data_path = DATA_DIR / 'synthetic_data.csv'
+    preprocessed_data_path = DATA_DIR / 'preprocessed_data.csv'
 
     if not os.path.exists(synthetic_data_path) or not os.path.exists(preprocessed_data_path):
         return render_template('index.html', message_1="Synthetic or preprocessed data not found.")
@@ -247,7 +267,11 @@ def train_model():
 @app.route('/explain_bias', methods=['POST'])
 def explain_bias():
     try:
-        data = request.json
+        if not openai.api_key:
+            return jsonify({"error": "Bias explanations are not configured."}), 503
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "A JSON object is required."}), 400
         original_bias = data.get('original_bias')
         combined_bias = data.get('combined_bias')
 
@@ -276,20 +300,20 @@ def explain_bias():
             ]
         )
         explanation = response['choices'][0]['message']['content']
-        print(f"Generated Explanation: {explanation}")  # Debugging
 
         return jsonify({"explanation": explanation})
 
-    except Exception as e:
-        print(f"Error in explain_bias: {e}")
-        return jsonify({"error": str(e)})
+    except (KeyError, TypeError, ValueError):
+        return jsonify({"error": "Invalid bias metrics."}), 400
+    except Exception:
+        return jsonify({"error": "Could not generate an explanation."}), 502
 
 @app.route('/get_bias_metrics', methods=['GET'])
 def get_bias_metrics():
     try:
         # Assuming the bias metrics are already calculated during the data generation step
-        preprocessed_path = os.path.join('data', 'preprocessed_data.csv')
-        synthetic_data_path = os.path.join('data', 'synthetic_data.csv')
+        preprocessed_path = DATA_DIR / 'preprocessed_data.csv'
+        synthetic_data_path = DATA_DIR / 'synthetic_data.csv'
 
         if not os.path.exists(preprocessed_path) or not os.path.exists(synthetic_data_path):
             return jsonify({"error": "Preprocessed or synthetic data not found."})
@@ -312,10 +336,9 @@ def get_bias_metrics():
             "combined_bias": combined_bias
         })
 
-    except Exception as e:
-        print(f"Error in get_bias_metrics: {e}")
-        return jsonify({"error": str(e)})
+    except Exception:
+        return jsonify({"error": "Could not calculate the bias metrics."}), 500
 
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    app.run(host="127.0.0.1", debug=False)
